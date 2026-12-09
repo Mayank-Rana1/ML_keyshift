@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KeyShift — Spatial Keyboard Drift &amp; Typo Corrector</title>
+  <meta name="description" content="Client-side spatial keyboard-drift and typing corrector for English and Romanized Hinglish using 2D circular QWERTY geometry, Radial Spatial Trie, Beam-Viterbi, and INT8 ONNX BPE reranking.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a href="#top" class="brand">
+        <svg class="brand-mark" width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="1.5" y="2.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.5"/>
+          <rect x="4.5" y="6" width="3" height="2.5" rx="0.6" fill="currentColor"/>
+          <rect x="8.5" y="6" width="3" height="2.5" rx="0.6" fill="currentColor"/>
+          <rect x="12.5" y="6" width="3" height="2.5" rx="0.6" fill="currentColor"/>
+          <rect x="5.5" y="10" width="3" height="2.5" rx="0.6" fill="currentColor"/>
+          <rect x="9.5" y="10" width="5" height="2.5" rx="0.6" fill="currentColor"/>
+          <rect x="6" y="14" width="8" height="1.4" rx="0.7" fill="currentColor"/>
+        </svg>
+        <span>KeyShift</span>
+      </a>
+
+      <nav class="nav" aria-label="Primary">
+        <a href="#workspace">Workspace</a>
+        <a href="#geometry">Geometry</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#benchmarks">Benchmarks</a>
+      </nav>
+
+      <div class="topbar-right">
+        <div class="engine-pill" id="status-bar" aria-live="polite">
+          <span class="dot loading" id="status-dot"></span>
+          <span id="status-text">Loading model...</span>
+        </div>
+        <a class="nav-gh" href="https://github.com/Mayank-Rana1/keyshift" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="intro">
+      <div class="container">
+        <div class="intro-grid">
+          <div class="intro-copy">
+            <h1>Spatial keyboard-drift recovery for fast and eyes-closed typing</h1>
+            <p class="lead">
+              KeyShift corrects multi-key hand shifts, circular key slips, finger-order reversals, and accidental
+              spacebar splits across English and Romanized Hinglish. Everything executes locally inside a browser
+              Web Worker with zero backend calls.
+            </p>
+          </div>
+          <dl class="spec-grid">
+            <div class="spec-item">
+              <dt>Bundle Size</dt>
+              <dd>~12.7 MB total</dd>
+            </div>
+            <div class="spec-item">
+              <dt>Pipeline</dt>
+              <dd>Radial Trie + INT8 BPE</dd>
+            </div>
+            <div class="spec-item">
+              <dt>Languages</dt>
+              <dd>English &amp; Hinglish</dd>
+            </div>
+            <div class="spec-item">
+              <dt>Execution</dt>
+              <dd>Local WASM Worker</dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="workspace">
+      <div class="container">
+        <div class="section-head">
+          <h2>Live Workspace</h2>
+          <div class="mode-switch" role="group" aria-label="Editor mode">
+            <button type="button" class="seg-btn active" id="mode-compare" data-mode="compare">Side-by-side</button>
+            <button type="button" class="seg-btn" id="mode-inplace" data-mode="inplace">In-place editor</button>
+          </div>
+        </div>
+
+        <div class="alert-banner hidden" id="model-alert">
+          <div class="alert-body">
+            <strong id="alert-title">Model files not found in ./model/</strong>
+            <p id="alert-desc">
+              Place <code>lm_pack.json.gz</code>, <code>bpe_tokenizer.json</code>, and <code>reranker_bpe_int8.onnx</code>
+              inside the <code>model/</code> directory before deploying, or load your local files below to test immediately.
+            </p>
+          </div>
+          <label class="btn btn-primary file-trigger">
+            <span>Select model files</span>
+            <input type="file" id="quick-file-input" multiple accept=".gz,.json,.onnx">
+          </label>
+        </div>
+
+        <div class="workspace-card">
+          <div class="panes compare-mode" id="editor-panes">
+            <div class="pane">
+              <div class="pane-head">
+                <label for="editor" class="pane-title" id="input-label">Raw input</label>
+                <span class="pane-meta" id="input-meta">0 words</span>
+              </div>
+              <textarea
+                id="editor"
+                class="textarea"
+                rows="6"
+                spellcheck="false"
+                autocorrect="off"
+                autocapitalize="off"
+                autocomplete="off"
+                placeholder="Type fast without looking at the keys, or pick a sample below. Press Ctrl+Space to run immediately."
+              ></textarea>
+            </div>
+
+            <div class="pane output-pane" id="output-pane">
+              <div class="pane-head">
+                <span class="pane-title">Corrected output</span>
+                <span class="pane-meta" id="meta-info">Waiting for input</span>
+              </div>
+              <div id="output-display" class="output-box" aria-live="polite">
+                <span class="output-placeholder">Corrected text will appear here.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <div class="action-group">
+              <button type="button" id="btn-fix" class="btn btn-primary" disabled>Fix text</button>
+              <button type="button" id="btn-undo" class="btn hidden" disabled>Undo raw</button>
+              <button type="button" id="btn-copy" class="btn">Copy output</button>
+              <button type="button" id="btn-clear" class="btn">Clear</button>
+            </div>
+            <div class="shortcut-row">
+              <span class="kbd-hint"><kbd>Ctrl</kbd>+<kbd>Space</kbd> fix</span>
+              <span class="kbd-hint" id="undo-hint"><kbd>Ctrl</kbd>+<kbd>Z</kbd> restore raw</span>
+            </div>
+          </div>
+
+          <div class="control-strip">
+            <label class="ctrl">
+              <input type="checkbox" id="opt-autofix" checked>
+              <span>Auto-fix on pause</span>
+            </label>
+
+            <label class="ctrl">
+              <span>Debounce</span>
+              <select id="opt-delay">
+                <option value="350">350 ms</option>
+                <option value="550" selected>550 ms</option>
+                <option value="850">850 ms</option>
+              </select>
+            </label>
+
+            <label class="ctrl">
+              <input type="checkbox" id="opt-reranker" checked>
+              <span>Stage-2 BPE reranker</span>
+            </label>
+
+            <label class="ctrl">
+              <span>Keyboard pitch</span>
+              <select id="opt-pitch">
+                <option value="1.0" selected>Standard (1.00)</option>
+                <option value="0.92">Compact laptop (0.92)</option>
+                <option value="1.08">Wide mechanical (1.08)</option>
+              </select>
+            </label>
+
+            <span class="ctrl-stat" id="inplace-meta"></span>
+          </div>
+
+          <div class="diff-section hidden" id="changes-box">
+            <div class="sub-label">Token edits</div>
+            <div class="diff-list" id="changes-list"></div>
+          </div>
+
+          <details class="sub-details" id="candidates-panel">
+            <summary>Top-3 ranked hypotheses (clauses up to 16 words)</summary>
+            <div class="cand-table" id="candidates-list">
+              <p class="muted">Run a correction to inspect ranked scores.</p>
+            </div>
+          </details>
+        </div>
+
+        <div class="samples-block">
+          <div class="samples-head">
+            <span class="sub-label">Test presets by error class</span>
+            <span class="muted">Click any example to load and run</span>
+          </div>
+          <div class="samples-grid" id="sample-buttons">
+            <button type="button" class="sample-card" data-text="nide o ea teiing to dsy how arw you">
+              <span class="sample-tag">Multi-word drift</span>
+              <span class="sample-text">nide o ea teiing to dsy how arw you</span>
+            </button>
+            <button type="button" class="sample-card" data-text="Huu gor ste upy t wil tslk to uoy late">
+              <span class="sample-tag">Heavy blind typing</span>
+              <span class="sample-text">Huu gor ste upy t wil tslk to uoy late</span>
+            </button>
+            <button type="button" class="sample-card" data-text="Hello, p;ease send ,e thebfile when you arw free!">
+              <span class="sample-tag">Shift spillover + merge</span>
+              <span class="sample-text">Hello, p;ease send ,e thebfile when you arw free!</span>
+            </button>
+            <button type="button" class="sample-card" data-text="bjsi kus ksr rsjs jsi aaj sham ko milte hain">
+              <span class="sample-tag">Hinglish hand shift</span>
+              <span class="sample-text">bjsi kus ksr rsjs jsi aaj sham ko milte hain</span>
+            </button>
+            <button type="button" class="sample-card" data-text="msin tjeek huu tum btsao gjar psr sab thik hsi">
+              <span class="sample-tag">Hinglish scatter</span>
+              <span class="sample-text">msin tjeek huu tum btsao gjar psr sab thik hsi</span>
+            </button>
+            <button type="button" class="sample-card" data-text="liej i want a system where it can read and under stand that like whayty i am trying to write it mau be different from what i am writing like it can chanerg it dord not hadh to br cotrcy bit">
+              <span class="sample-tag">Long streaming clause</span>
+              <span class="sample-text">liej i want a system where it can read and under stand that like whayty...</span>
+            </button>
+            <button type="button" class="sample-card" data-text="yaar ye kaam abji khatam nhi hua, kal dekjte hain!">
+              <span class="sample-tag">Hinglish SMS preserve</span>
+              <span class="sample-text">yaar ye kaam abji khatam nhi hua, kal dekjte hain!</span>
+            </button>
+            <button type="button" class="sample-card" data-text="so for that i will send you the full view also weight">
+              <span class="sample-tag">Clean preservation</span>
+              <span class="sample-text">so for that i will send you the full view also weight</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="geometry">
+      <div class="container">
+        <div class="section-head">
+          <h2>Interactive 2D Circular Keyboard Geometry</h2>
+          <span class="muted">Hover or click any key to inspect its staggered Ring-1 and Ring-2 spatial neighborhood</span>
+        </div>
+
+        <div class="geometry-card">
+          <div class="kbd-wrap" id="kbd-visualizer" aria-label="Interactive QWERTY spatial map"></div>
+          <div class="kbd-footer">
+            <div class="legend">
+              <span class="legend-item"><i class="swatch sw-center"></i>Selected key (cost 0.00)</span>
+              <span class="legend-item"><i class="swatch sw-r1"></i>Ring 1, r &le; 1.35 (cost 0.24&ndash;0.32)</span>
+              <span class="legend-item"><i class="swatch sw-r2"></i>Ring 2, r &le; 2.32 (cost 0.35&ndash;0.65)</span>
+            </div>
+            <div class="kbd-readout" id="kbd-readout">
+              Key <strong>f</strong>: Ring-1 [d, g, r, c, v, t] &middot; Ring-2 [s, e, y, h, b, x, 4, 5]
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2>Two-Stage Hybrid Architecture</h2>
+          <span class="muted">Separating physical keyboard geometry from conversational language modeling</span>
+        </div>
+
+        <div class="pipeline" aria-label="Inference pipeline">
+          <div class="pipe-step">
+            <span class="pipe-idx">01</span>
+            <h3>Shift-Safe Tokenizer</h3>
+            <p>Preserves casing and outer punctuation while keeping right-hand shift spillovers like <code>p;ease</code> and <code>,e</code> intact.</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-idx">02</span>
+            <h3>Radial Spatial Trie</h3>
+            <p>Frequency-guided 360-degree Ring-1/Ring-2 traversal plus an 11-state &plusmn;2 key shift disk, rollovers, and exact-length reversals.</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-idx">03</span>
+            <h3>Streaming Beam-Viterbi</h3>
+            <p>Decodes 8-word chunks with 3-word lookahead, split/merge lattice edges, and HMM shift persistence across consecutive words.</p>
+          </div>
+          <div class="pipe-step">
+            <span class="pipe-idx">04</span>
+            <h3>INT8 BPE Reranker</h3>
+            <p>Confidence-gated 4-layer causal Transformer (8,192 BPE subwords) blends <code>0.35 LM_tri + 0.65 LM_bpe</code> in one pass.</p>
+          </div>
+        </div>
+
+        <div class="two-col">
+          <div class="info-card">
+            <h3>Why not a pure end-to-end character LLM?</h3>
+            <p>
+              Small character Seq2Seq models under 5M parameters have to learn QWERTY coordinates, spelling, and
+              grammar inside the same tiny weights, causing attention drift on multi-word blind typing. Encoding
+              2D staggered geometry explicitly cuts model size to ~12.7 MB while staying fast on CPU and browser WASM.
+            </p>
+          </div>
+          <div class="info-card">
+            <h3>Intentional Scope &amp; Guardrails</h3>
+            <p>
+              KeyShift targets motor and keyboard-layout errors, not semantic rewrites. High-frequency valid words
+              carry clean-word inertia so words like <code>weight</code>, <code>view</code>, and <code>late</code>
+              stay untouched, and URLs, numbers, and code identifiers pass through verbatim.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="benchmarks">
+      <div class="container">
+        <div class="section-head">
+          <h2>Measured v3.2 Cold-Cache Benchmarks</h2>
+          <span class="muted">Zero-PyTorch CPU runtime on the ~12.65 MB English + Hinglish bundle</span>
+        </div>
+
+        <div class="table-wrap">
+          <table class="bench-table">
+            <thead>
+              <tr>
+                <th>Raw Input</th>
+                <th>Corrected Output</th>
+                <th class="num">Latency</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="mono">nide o ea teiing to dsy how arw you</td>
+                <td>nice i was trying to say how are you</td>
+                <td class="num mono">43.2 ms</td>
+              </tr>
+              <tr>
+                <td class="mono">Huu gor ste upy t wil tslk to uoy late</td>
+                <td>Hi how are you i will talk to you late</td>
+                <td class="num mono">55.7 ms</td>
+              </tr>
+              <tr>
+                <td class="mono">Hello, p;ease send ,e thebfile when you arw free!</td>
+                <td>Hello, please send me the file when you are free!</td>
+                <td class="num mono">36.2 ms</td>
+              </tr>
+              <tr>
+                <td class="mono">alao i eant the words to be seeing like a surrounding like may be in a circle</td>
+                <td>also i want the words to be seeing like a surrounding like maybe in a circle</td>
+                <td class="num mono">51.6 ms</td>
+              </tr>
+              <tr>
+                <td class="mono">bjsi kus ksr rsjs jsi aaj sham ko milte hain</td>
+                <td>bhai kya kar raha hai aaj sham ko milte hain</td>
+                <td class="num mono">37.2 ms</td>
+              </tr>
+              <tr>
+                <td class="mono">msin tjeek huu tum btsao gjar psr sab thik hsi</td>
+                <td>main theek hu tum batao ghar par sab thik hai</td>
+                <td class="num mono">52.0 ms</td>
+              </tr>
+              <tr>
+                <td class="mono">so for that i will send you the full view also weight</td>
+                <td>so for that i will send you the full view also weight</td>
+                <td class="num mono">26.6 ms</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <details class="sub-details bundle-drawer" id="local-loader-panel">
+          <summary>Custom model bundle loader &amp; runtime diagnostics</summary>
+          <div class="drawer-body">
+            <div class="diag-row" id="diag-info">Status: initializing Web Worker...</div>
+            <div class="loader-grid">
+              <label class="file-field">
+                <span>lm_pack.json.gz (required)</span>
+                <input type="file" id="file-lm" accept=".gz,.json">
+              </label>
+              <label class="file-field">
+                <span>bpe_tokenizer.json (optional)</span>
+                <input type="file" id="file-bpe" accept=".json">
+              </label>
+              <label class="file-field">
+                <span>reranker_bpe_int8.onnx (optional)</span>
+                <input type="file" id="file-onnx" accept=".onnx">
+              </label>
+            </div>
+            <div class="loader-actions">
+              <button type="button" id="btn-load-local" class="btn">Load selected bundle</button>
+              <span class="muted" id="loader-note">Default bundle loads automatically from ./model/ on GitHub Pages.</span>
+            </div>
+          </div>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>KeyShift &middot; Local browser inference via Web Worker &amp; ONNX Runtime Web. No keystrokes leave your device.</span>
+      <div class="footer-links">
+        <a href="https://github.com/Mayank-Rana1/keyshift" target="_blank" rel="noopener">Repository</a>
+        <a href="https://github.com/Mayank-Rana1/keyshift/blob/main/README.md" target="_blank" rel="noopener">Documentation</a>
+        <a href="https://github.com/Mayank-Rana1/keyshift/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
