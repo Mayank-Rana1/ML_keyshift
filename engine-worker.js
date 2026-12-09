@@ -1,7 +1,8 @@
-/* KeyShift Web Worker Runtime (v3.2+ Circular Radial Trie + Streaming Beam-Viterbi + INT8 BPE ONNX) */
+/* KeyShift Web Worker Runtime (v3.2+ Progressive Streaming + Cache API + Radial Trie + INT8 BPE) */
 "use strict";
 
 const ORT_CDN = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+const CACHE_NAME = "keyshift-bundle-v32";
 const PAD_IDX = 0;
 const BOS_IDX = 1;
 const EOS_IDX = 2;
@@ -14,17 +15,120 @@ const HINGLISH_SMS_FLOOR = [
 ];
 
 let ortLoaded = false;
-try {
-  importScripts(ORT_CDN + "ort.min.js");
-  if (typeof ort !== "undefined") {
-    ort.env.wasm.wasmPaths = ORT_CDN;
-    // GitHub Pages serves without COOP/COEP headers; single-threaded WASM avoids SharedArrayBuffer errors.
-    ort.env.wasm.numThreads = 1;
-    ort.env.wasm.proxy = false;
-    ortLoaded = true;
+
+function ensureOrtLoaded() {
+  if (ortLoaded) return true;
+  try {
+    importScripts(ORT_CDN + "ort.min.js");
+    if (typeof ort !== "undefined") {
+      ort.env.wasm.wasmPaths = ORT_CDN;
+      ort.env.wasm.numThreads = 1;
+      ort.env.wasm.proxy = false;
+      ortLoaded = true;
+    }
+  } catch (_) {
+    ortLoaded = false;
   }
-} catch (_) {
-  ortLoaded = false;
+  return ortLoaded;
+}
+
+async function fetchWithProgress(url, stageKey) {
+  // 1. Try browser Cache API first for instant repeat visits
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      const cachedResp = await cache.match(url);
+      if (cachedResp && cachedResp.ok) {
+        const buf = await cachedResp.arrayBuffer();
+        self.postMessage({
+          type: "progress",
+          stage: stageKey,
+          phase: "cached",
+          loaded: buf.byteLength,
+          total: buf.byteLength,
+          cached: true
+        });
+        return { buffer: buf, cached: true };
+      }
+    } catch (_) {
+      // Cache API unavailable or restricted; continue with network fetch
+    }
+  }
+
+  // 2. Network fetch with streaming ReadableStream byte progress
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error("HTTP " + resp.status + " fetching " + url);
+  }
+
+  const contentLen = Number(resp.headers.get("content-length") || 0);
+  if (!resp.body || typeof resp.body.getReader !== "function") {
+    const buf = await resp.arrayBuffer();
+    self.postMessage({
+      type: "progress",
+      stage: stageKey,
+      phase: "downloading",
+      loaded: buf.byteLength,
+      total: buf.byteLength,
+      cached: false
+    });
+    return { buffer: buf, cached: false };
+  }
+
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let loaded = 0;
+  let lastEmit = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    loaded += value.byteLength;
+    const now = performance.now();
+    if (now - lastEmit >= 45) {
+      lastEmit = now;
+      self.postMessage({
+        type: "progress",
+        stage: stageKey,
+        phase: "downloading",
+        loaded,
+        total: contentLen,
+        cached: false
+      });
+    }
+  }
+
+  const combined = new Uint8Array(loaded);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    combined.set(chunks[i], offset);
+    offset += chunks[i].byteLength;
+  }
+
+  self.postMessage({
+    type: "progress",
+    stage: stageKey,
+    phase: "downloaded",
+    loaded,
+    total: contentLen > loaded ? contentLen : loaded,
+    cached: false
+  });
+
+  // Store raw bytes in Cache API for future instant page loads
+  if (typeof caches !== "undefined") {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(url, new Response(combined.buffer.slice(0), {
+        status: 200,
+        headers: { "Content-Type": "application/octet-stream" }
+      }));
+    } catch (_) {
+      // Ignore quota errors
+    }
+  }
+
+  return { buffer: combined.buffer, cached: false };
 }
 
 async function decodeGzipJson(arrayBuffer) {
@@ -586,6 +690,11 @@ class BlindTypeEngineJS {
     this.setPitch(xPitch);
   }
 
+  attachNeural(bpeData, ortSession) {
+    this.bpeTok = bpeData ? new BpeTokenizerJS(bpeData) : null;
+    this.ortSession = ortSession;
+  }
+
   setPitch(xPitch) {
     this.layout = new KeyboardLayout(xPitch, 1.0, 1.35, 2.32);
     this.trie = new RadialSpatialTrie(this.layout);
@@ -968,78 +1077,87 @@ class BlindTypeEngineJS {
 
 let engine = null;
 
-async function initFromBuffers(lmBuf, bpeBuf, onnxBuf, xPitch) {
+async function setupStage1(lmBuf, xPitch, fromCache) {
+  self.postMessage({ type: "progress", stage: "s1", phase: "indexing", loaded: lmBuf.byteLength, total: lmBuf.byteLength, cached: fromCache });
   const lmData = await decodeGzipJson(lmBuf);
-  let bpeData = null;
-  if (bpeBuf) {
-    bpeData = JSON.parse(new TextDecoder("utf-8").decode(new Uint8Array(bpeBuf)));
-  }
-
-  let ortSession = null;
-  let modeLabel = "Stage 1 only";
-  if (onnxBuf && bpeData && ortLoaded) {
-    try {
-      ortSession = await ort.InferenceSession.create(new Uint8Array(onnxBuf), {
-        executionProviders: ["wasm"]
-      });
-      modeLabel = "Stage 1 + INT8 BPE";
-    } catch (_) {
-      modeLabel = "Stage 1 only (WASM fallback)";
+  engine = new BlindTypeEngineJS(lmData, null, null, xPitch || 1.0);
+  self.postMessage({
+    type: "stage1_ready",
+    info: {
+      vocabSize: engine.trie.vocab.size,
+      bigramCount: engine.lm.bigramCount,
+      trigramCount: engine.lm.trigramCount,
+      cached: fromCache
     }
-  }
+  });
+}
 
-  engine = new BlindTypeEngineJS(lmData, bpeData, ortSession, xPitch || 1.0);
-  if (ortSession) {
-    await engine.correctLine("hello bhai", true, false);
+async function setupStage2(bpeBuf, onnxBuf, fromCache) {
+  if (!bpeBuf || !onnxBuf) {
+    self.postMessage({ type: "stage2_ready", info: { hasNeural: false, reason: "Optional ONNX files absent", cached: false } });
+    return;
   }
-  return {
-    vocabSize: engine.trie.vocab.size,
-    bigramCount: engine.lm.bigramCount,
-    trigramCount: engine.lm.trigramCount,
-    hasNeural: Boolean(ortSession),
-    mode: modeLabel
-  };
+  self.postMessage({ type: "progress", stage: "s2", phase: "compiling", loaded: onnxBuf.byteLength, total: onnxBuf.byteLength, cached: fromCache });
+  if (!ensureOrtLoaded()) {
+    self.postMessage({ type: "stage2_ready", info: { hasNeural: false, reason: "ONNX Runtime CDN unavailable", cached: false } });
+    return;
+  }
+  try {
+    const bpeData = JSON.parse(new TextDecoder("utf-8").decode(new Uint8Array(bpeBuf)));
+    const ortSession = await ort.InferenceSession.create(new Uint8Array(onnxBuf), {
+      executionProviders: ["wasm"]
+    });
+    if (engine) {
+      engine.attachNeural(bpeData, ortSession);
+      await engine.correctLine("hello bhai", true, false);
+    }
+    self.postMessage({ type: "stage2_ready", info: { hasNeural: true, cached: fromCache } });
+  } catch (err) {
+    self.postMessage({
+      type: "stage2_ready",
+      info: { hasNeural: false, reason: err && err.message ? err.message : "WASM init failed", cached: false }
+    });
+  }
 }
 
 async function initFromUrls(basePath, xPitch) {
-  const lmResp = await fetch(basePath + "/lm_pack.json.gz");
-  if (!lmResp.ok) {
-    throw new Error("Could not fetch " + basePath + "/lm_pack.json.gz (HTTP " + lmResp.status + ")");
-  }
-  const lmBuf = await lmResp.arrayBuffer();
+  // Progressive load: Stage 1 downloads & activates FIRST so user can type right away
+  const lmRes = await fetchWithProgress(basePath + "/lm_pack.json.gz", "s1");
+  await setupStage1(lmRes.buffer, xPitch, lmRes.cached);
 
-  let bpeBuf = null;
-  let onnxBuf = null;
+  // Stage 2 downloads and compiles in background without blocking Stage-1 inference
   try {
-    const [bpeResp, onnxResp] = await Promise.all([
-      fetch(basePath + "/bpe_tokenizer.json"),
-      fetch(basePath + "/reranker_bpe_int8.onnx")
+    const [bpeRes, onnxRes] = await Promise.all([
+      fetchWithProgress(basePath + "/bpe_tokenizer.json", "bpe"),
+      fetchWithProgress(basePath + "/reranker_bpe_int8.onnx", "s2")
     ]);
-    if (bpeResp.ok && onnxResp.ok) {
-      bpeBuf = await bpeResp.arrayBuffer();
-      onnxBuf = await onnxResp.arrayBuffer();
-    }
-  } catch (_) {
-    // Stage 1 works independently if Stage 2 files are absent
+    await setupStage2(bpeRes.buffer, onnxRes.buffer, bpeRes.cached && onnxRes.cached);
+  } catch (err) {
+    self.postMessage({
+      type: "stage2_ready",
+      info: { hasNeural: false, reason: "Stage-2 files skipped", cached: false }
+    });
   }
-  return initFromBuffers(lmBuf, bpeBuf, onnxBuf, xPitch);
+}
+
+async function initFromBuffers(lmBuf, bpeBuf, onnxBuf, xPitch) {
+  await setupStage1(lmBuf, xPitch, true);
+  await setupStage2(bpeBuf, onnxBuf, true);
 }
 
 self.onmessage = async (event) => {
   const msg = event.data;
   try {
     if (msg.type === "init_urls") {
-      const info = await initFromUrls(msg.basePath || "model", msg.xPitch || 1.0);
-      self.postMessage({ type: "ready", info });
+      await initFromUrls(msg.basePath || "model", msg.xPitch || 1.0);
     } else if (msg.type === "init_buffers") {
-      const info = await initFromBuffers(msg.lmBuf, msg.bpeBuf, msg.onnxBuf, msg.xPitch || 1.0);
-      self.postMessage({ type: "ready", info });
+      await initFromBuffers(msg.lmBuf, msg.bpeBuf, msg.onnxBuf, msg.xPitch || 1.0);
     } else if (msg.type === "set_pitch") {
       if (engine) engine.setPitch(Number(msg.xPitch) || 1.0);
       self.postMessage({ type: "pitch_updated", xPitch: Number(msg.xPitch) || 1.0 });
     } else if (msg.type === "correct") {
       if (!engine) {
-        self.postMessage({ type: "error", reqId: msg.reqId, message: "Engine not initialized." });
+        self.postMessage({ type: "error", reqId: msg.reqId, message: "Stage 1 still loading." });
         return;
       }
       const t0 = performance.now();
@@ -1053,6 +1171,7 @@ self.onmessage = async (event) => {
         lineTokens: result.lineTokens,
         diffs: result.diffs,
         topK: result.topK,
+        usedNeural: Boolean(msg.useNeural && engine.ortSession),
         ms
       });
     }

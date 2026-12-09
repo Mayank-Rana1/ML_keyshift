@@ -8,62 +8,98 @@
   const inputMeta = document.getElementById("input-meta");
   const metaInfo = document.getElementById("meta-info");
   const inplaceMeta = document.getElementById("inplace-meta");
-  const statusDot = document.getElementById("status-dot");
-  const statusText = document.getElementById("status-text");
   const modelAlert = document.getElementById("model-alert");
-  const diagInfo = document.getElementById("diag-info");
+  const alertDesc = document.getElementById("alert-desc");
 
+  // Side model rail elements
+  const overallBadge = document.getElementById("overall-badge");
+  const statusText = document.getElementById("status-text");
+  const overallBar = document.getElementById("overall-bar");
+  const overallLabel = document.getElementById("overall-label");
+  const overallPct = document.getElementById("overall-pct");
+  const s1State = document.getElementById("s1-state");
+  const s1Bar = document.getElementById("s1-bar");
+  const s1Detail = document.getElementById("s1-detail");
+  const s2State = document.getElementById("s2-state");
+  const s2Bar = document.getElementById("s2-bar");
+  const s2Detail = document.getElementById("s2-detail");
+  const statVocab = document.getElementById("stat-vocab");
+  const statLatency = document.getElementById("stat-latency");
+  const statCache = document.getElementById("stat-cache");
+
+  // Controls
   const modeCompareBtn = document.getElementById("mode-compare");
   const modeInplaceBtn = document.getElementById("mode-inplace");
   const btnFix = document.getElementById("btn-fix");
   const btnUndo = document.getElementById("btn-undo");
   const btnCopy = document.getElementById("btn-copy");
   const btnClear = document.getElementById("btn-clear");
-  const undoHint = document.getElementById("undo-hint");
-
+  const btnHypotheses = document.getElementById("btn-hypotheses");
   const optAutofix = document.getElementById("opt-autofix");
-  const optDelay = document.getElementById("opt-delay");
   const optReranker = document.getElementById("opt-reranker");
   const optPitch = document.getElementById("opt-pitch");
 
   const changesBox = document.getElementById("changes-box");
   const changesList = document.getElementById("changes-list");
-  const candidatesPanel = document.getElementById("candidates-panel");
+  const hypothesesBox = document.getElementById("hypotheses-box");
   const candidatesList = document.getElementById("candidates-list");
   const sampleButtons = document.getElementById("sample-buttons");
-
   const quickFileInput = document.getElementById("quick-file-input");
-  const fileLm = document.getElementById("file-lm");
-  const fileBpe = document.getElementById("file-bpe");
-  const fileOnnx = document.getElementById("file-onnx");
-  const btnLoadLocal = document.getElementById("btn-load-local");
-  const loaderNote = document.getElementById("loader-note");
+  const railFileInput = document.getElementById("rail-file-input");
 
   const kbdVisualizer = document.getElementById("kbd-visualizer");
   const kbdReadout = document.getElementById("kbd-readout");
+  const shiftBtns = Array.from(document.querySelectorAll(".shift-btn"));
 
   let worker = null;
-  let modelReady = false;
+  let stage1Ready = false;
+  let stage2Ready = false;
+  let s1Progress = 0;
+  let s2Progress = 0;
   let viewMode = "compare";
+  let showHypotheses = false;
   let reqCounter = 0;
   let lastFixedValue = "";
   let lastOutputText = "";
   let debounceTimer = null;
   const undoStack = [];
 
-  function setStatus(state, text) {
-    statusDot.className = "dot " + state;
-    statusText.textContent = text;
+  let activeKey = "f";
+  let shiftPreview = 0;
+  let highlightKeyFn = null;
+
+  function fmtMB(bytes) {
+    if (!bytes || bytes <= 0) return "0.0 MB";
+    return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  function updateOverallProgress(labelText) {
+    // Stage 1 accounts for 55%, Stage 2 accounts for 45%
+    const pct = Math.min(100, Math.round(s1Progress * 0.55 + s2Progress * 0.45));
+    overallBar.style.width = Math.max(4, pct) + "%";
+    overallPct.textContent = pct + "%";
+    if (labelText) overallLabel.textContent = labelText;
+    if (pct >= 100) {
+      overallBar.classList.add("done");
+    } else {
+      overallBar.classList.remove("done");
+    }
+  }
+
+  function setBadge(state, label) {
+    overallBadge.className = "state-badge " + state;
+    statusText.textContent = label;
   }
 
   function updateWordCount() {
-    const trimmed = editor.value.trim();
-    const n = trimmed ? trimmed.split(/\s+/).length : 0;
+    const t = editor.value.trim();
+    const n = t ? t.split(/\s+/).length : 0;
     inputMeta.textContent = n === 1 ? "1 word" : n + " words";
   }
 
-  function updateUndoButton() {
-    btnUndo.disabled = undoStack.length === 0;
+  function setMetrics(text) {
+    metaInfo.textContent = text;
+    inplaceMeta.textContent = viewMode === "inplace" ? text : "";
   }
 
   function setViewMode(mode) {
@@ -72,31 +108,20 @@
     editorPanes.classList.toggle("compare-mode", isCompare);
     editorPanes.classList.toggle("inplace-mode", !isCompare);
     modeCompareBtn.classList.toggle("active", isCompare);
+    modeCompareBtn.setAttribute("aria-selected", String(isCompare));
     modeInplaceBtn.classList.toggle("active", !isCompare);
+    modeInplaceBtn.setAttribute("aria-selected", String(!isCompare));
     inputLabel.textContent = isCompare ? "Raw input" : "Live editor";
     btnUndo.classList.toggle("hidden", isCompare);
-    undoHint.classList.toggle("hidden", isCompare);
-    btnCopy.textContent = isCompare ? "Copy output" : "Copy text";
-    if (!isCompare) {
-      inplaceMeta.textContent = metaInfo.textContent;
-    } else {
-      inplaceMeta.textContent = "";
-    }
+    inplaceMeta.textContent = isCompare ? "" : metaInfo.textContent;
   }
 
-  function setMetrics(text) {
-    metaInfo.textContent = text;
-    if (viewMode === "inplace") {
-      inplaceMeta.textContent = text;
-    }
-  }
-
-  function renderOutputTokens(lineTokens, fallbackText) {
+  function renderOutput(lineTokens, fallbackText) {
     outputDisplay.innerHTML = "";
     if (!fallbackText.trim()) {
       const span = document.createElement("span");
-      span.className = "output-placeholder";
-      span.textContent = "Corrected text will appear here.";
+      span.className = "placeholder";
+      span.textContent = "Corrected text appears here with changed words marked.";
       outputDisplay.appendChild(span);
       return;
     }
@@ -123,6 +148,16 @@
     }
   }
 
+  function firstDiffChar(rawWord, fixedWord) {
+    const a = rawWord.toLowerCase();
+    const b = fixedWord.toLowerCase();
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+      if (a[i] !== b[i]) return b[i];
+    }
+    return b[0] || a[0] || "f";
+  }
+
   function renderDiffs(diffs) {
     changesList.innerHTML = "";
     if (!diffs || diffs.length === 0) {
@@ -131,20 +166,32 @@
     }
     changesBox.classList.remove("hidden");
     for (let i = 0; i < diffs.length; i++) {
-      const chip = document.createElement("span");
+      const d = diffs[i];
+      const chip = document.createElement("button");
+      chip.type = "button";
       chip.className = "diff-chip";
+      chip.title = "Inspect key neighborhood on keyboard map";
 
       const oldSpan = document.createElement("span");
       oldSpan.className = "diff-old";
-      oldSpan.textContent = diffs[i].from;
+      oldSpan.textContent = d.from;
 
       const newSpan = document.createElement("span");
       newSpan.className = "diff-new";
-      newSpan.textContent = diffs[i].to;
+      newSpan.textContent = d.to;
 
       chip.appendChild(oldSpan);
       chip.appendChild(document.createTextNode(" -> "));
       chip.appendChild(newSpan);
+
+      const inspectChar = firstDiffChar(d.from, d.to);
+      chip.addEventListener("mouseenter", function () {
+        if (highlightKeyFn) highlightKeyFn(inspectChar);
+      });
+      chip.addEventListener("click", function () {
+        if (highlightKeyFn) highlightKeyFn(inspectChar);
+      });
+
       changesList.appendChild(chip);
     }
   }
@@ -152,10 +199,10 @@
   function renderTopK(topK) {
     candidatesList.innerHTML = "";
     if (!topK || topK.length === 0) {
-      const p = document.createElement("p");
-      p.className = "muted";
-      p.textContent = "Top hypotheses are shown for single-line clauses up to 16 words.";
-      candidatesList.appendChild(p);
+      const span = document.createElement("span");
+      span.className = "muted";
+      span.textContent = "Top hypotheses are shown for single-line clauses up to 16 words.";
+      candidatesList.appendChild(span);
       return;
     }
     for (let i = 0; i < topK.length; i++) {
@@ -167,7 +214,7 @@
 
       const sc = document.createElement("span");
       sc.className = "cand-score";
-      sc.textContent = "score " + topK[i].score;
+      sc.textContent = topK[i].score.toFixed(2);
 
       row.appendChild(txt);
       row.appendChild(sc);
@@ -176,14 +223,14 @@
   }
 
   function triggerCorrection(force = false) {
-    if (!modelReady || !worker) return;
+    if (!stage1Ready || !worker) return;
     const current = editor.value;
     if (!current.trim()) {
       lastOutputText = "";
-      renderOutputTokens([], "");
+      renderOutput([], "");
       renderDiffs([]);
       renderTopK([]);
-      setMetrics("Waiting for input");
+      setMetrics("Ready");
       return;
     }
     if (!force && viewMode === "inplace" && current === lastFixedValue) return;
@@ -194,8 +241,8 @@
       type: "correct",
       reqId,
       text: current,
-      useNeural: optReranker.checked,
-      includeTopK: candidatesPanel.open
+      useNeural: optReranker.checked && stage2Ready,
+      includeTopK: showHypotheses
     });
   }
 
@@ -208,16 +255,30 @@
     lastFixedValue = prev.text;
     updateWordCount();
     renderDiffs([]);
-    setMetrics("Restored raw text");
-    updateUndoButton();
+    setMetrics("Restored raw");
+    btnUndo.disabled = undoStack.length === 0;
   }
 
-  async function sendLocalFiles(lmFile, bpeFile, onnxFile) {
+  async function loadManualFiles(fileList) {
+    const files = Array.from(fileList || []);
+    let lmFile = null, bpeFile = null, onnxFile = null;
+    for (const f of files) {
+      const n = f.name.toLowerCase();
+      if (n.endsWith(".gz") || n.includes("lm_pack")) lmFile = f;
+      else if (n.endsWith(".onnx")) onnxFile = f;
+      else if (n.endsWith(".json")) bpeFile = f;
+    }
     if (!lmFile) {
-      loaderNote.textContent = "Select lm_pack.json.gz to initialize Stage 1.";
+      alertDesc.textContent = "Include lm_pack.json.gz in your selection.";
       return;
     }
-    setStatus("loading", "Loading local bundle...");
+    stage1Ready = false;
+    stage2Ready = false;
+    s1Progress = 10;
+    s2Progress = 0;
+    setBadge("loading", "Loading local");
+    updateOverallProgress("Reading local bundle...");
+
     const lmBuf = await lmFile.arrayBuffer();
     const bpeBuf = bpeFile ? await bpeFile.arrayBuffer() : null;
     const onnxBuf = onnxFile ? await onnxFile.arrayBuffer() : null;
@@ -232,38 +293,109 @@
   }
 
   function startWorker() {
+    setBadge("loading", "Downloading");
+    s1State.textContent = "Downloading";
+    s1State.className = "stage-state is-active";
+    updateOverallProgress("Fetching Stage-1 language model...");
+
     worker = new Worker("engine-worker.js");
     worker.onmessage = function (event) {
       const msg = event.data;
 
-      if (msg.type === "ready") {
-        modelReady = true;
+      if (msg.type === "progress") {
+        if (msg.stage === "s1") {
+          if (msg.phase === "indexing") {
+            s1Progress = 88;
+            s1Bar.style.width = "88%";
+            s1State.textContent = "Indexing";
+            s1Detail.textContent = "Building 2D Radial Spatial Trie...";
+            updateOverallProgress("Indexing vocabulary trie...");
+          } else {
+            const hasTotal = msg.total > 0 && msg.loaded <= msg.total;
+            const p = hasTotal ? Math.round((msg.loaded / msg.total) * 80) : Math.min(75, Math.round((msg.loaded / (7.8 * 1024 * 1024)) * 75));
+            s1Progress = Math.max(s1Progress, p);
+            s1Bar.style.width = s1Progress + "%";
+            s1State.textContent = msg.cached ? "Cached" : (hasTotal ? Math.round((msg.loaded / msg.total) * 100) + "%" : fmtMB(msg.loaded));
+            s1Detail.textContent = msg.cached
+              ? "Loaded from browser cache (" + fmtMB(msg.loaded) + ")"
+              : (hasTotal ? fmtMB(msg.loaded) + " / " + fmtMB(msg.total) : fmtMB(msg.loaded) + " downloaded");
+            updateOverallProgress("Downloading Stage-1 LM...");
+          }
+        } else if (msg.stage === "s2") {
+          s2State.className = "stage-state is-active";
+          if (msg.phase === "compiling") {
+            s2Progress = 85;
+            s2Bar.style.width = "85%";
+            s2State.textContent = "Warming";
+            s2Detail.textContent = "Initializing WASM ONNX session...";
+            updateOverallProgress("Warming INT8 BPE reranker...");
+          } else {
+            const hasTotal = msg.total > 0 && msg.loaded <= msg.total;
+            const p = hasTotal ? Math.round((msg.loaded / msg.total) * 78) : Math.min(75, Math.round((msg.loaded / (4.6 * 1024 * 1024)) * 75));
+            s2Progress = Math.max(s2Progress, p);
+            s2Bar.style.width = s2Progress + "%";
+            s2State.textContent = msg.cached ? "Cached" : (hasTotal ? Math.round((msg.loaded / msg.total) * 100) + "%" : fmtMB(msg.loaded));
+            s2Detail.textContent = msg.cached
+              ? "Loaded from browser cache (" + fmtMB(msg.loaded) + ")"
+              : (hasTotal ? fmtMB(msg.loaded) + " / " + fmtMB(msg.total) : fmtMB(msg.loaded) + " downloaded");
+            updateOverallProgress("Stage 1 live - downloading BPE...");
+          }
+        }
+      } else if (msg.type === "stage1_ready") {
+        stage1Ready = true;
+        s1Progress = 100;
+        s1Bar.style.width = "100%";
+        s1Bar.classList.add("done");
+        s1State.textContent = "Ready";
+        s1State.className = "stage-state is-ready";
+        s1Detail.textContent = msg.info.vocabSize.toLocaleString() + " words, " + msg.info.trigramCount.toLocaleString() + " trigrams";
+        statVocab.textContent = msg.info.vocabSize.toLocaleString();
+        statCache.textContent = msg.info.cached ? "Browser cache" : "Downloaded";
+
         btnFix.disabled = false;
         modelAlert.classList.add("hidden");
-        setStatus("ready", msg.info.mode);
-        diagInfo.textContent =
-          "Loaded: " + msg.info.vocabSize.toLocaleString() + " words | " +
-          msg.info.bigramCount.toLocaleString() + " bigrams | " +
-          msg.info.trigramCount.toLocaleString() + " trigrams | " +
-          msg.info.mode;
+        setBadge("partial", "Stage 1 live");
+        setMetrics("Ready (Stage 1)");
+        updateOverallProgress("Stage 1 ready - loading Stage 2...");
 
-        if (!msg.info.hasNeural) {
+        if (editor.value.trim()) {
+          triggerCorrection(true);
+        }
+      } else if (msg.type === "stage2_ready") {
+        s2Progress = 100;
+        s2Bar.style.width = "100%";
+        if (msg.info.hasNeural) {
+          stage2Ready = true;
+          s2Bar.classList.add("done");
+          s2State.textContent = "Active";
+          s2State.className = "stage-state is-ready";
+          s2Detail.textContent = "8,192 BPE subwords / INT8 WASM";
+          optReranker.disabled = false;
+          setBadge("ready", "Ready");
+          updateOverallProgress("Full two-stage model active");
+          if (msg.info.cached) statCache.textContent = "Browser cache";
+          if (viewMode === "compare" && editor.value.trim()) {
+            triggerCorrection(true);
+          }
+        } else {
+          stage2Ready = false;
+          s2State.textContent = "Off";
+          s2State.className = "stage-state";
+          s2Detail.textContent = msg.info.reason || "Stage 1 only";
           optReranker.checked = false;
           optReranker.disabled = true;
-        } else {
-          optReranker.disabled = false;
+          setBadge("ready", "Stage 1 ready");
+          updateOverallProgress("Running Stage-1 spatial engine");
         }
-        loaderNote.textContent = "Bundle active.";
-        if (editor.value.trim()) triggerCorrection(true);
       } else if (msg.type === "pitch_updated") {
-        setMetrics("Layout pitch " + msg.xPitch.toFixed(2));
+        setMetrics("Pitch " + msg.xPitch.toFixed(2) + "x");
         if (editor.value.trim()) triggerCorrection(true);
       } else if (msg.type === "result") {
         if (msg.reqId !== reqCounter) return;
         if (editor.value !== msg.rawText) return;
 
         lastOutputText = msg.fixedText;
-        renderOutputTokens(msg.lineTokens, msg.fixedText);
+        renderOutput(msg.lineTokens, msg.fixedText);
 
         if (viewMode === "inplace") {
           if (msg.fixedText !== msg.rawText) {
@@ -273,7 +405,7 @@
               end: editor.selectionEnd
             });
             if (undoStack.length > 30) undoStack.shift();
-            updateUndoButton();
+            btnUndo.disabled = false;
 
             const trailingSpace = /\s+$/.exec(msg.rawText);
             const nextVal = msg.fixedText + (trailingSpace ? trailingSpace[0] : "");
@@ -286,15 +418,21 @@
           }
         }
 
-        const editLabel = msg.diffs.length === 1 ? "1 edit" : msg.diffs.length + " edits";
-        setMetrics(msg.ms.toFixed(1) + " ms · " + editLabel);
+        const edits = msg.diffs.length === 1 ? "1 edit" : msg.diffs.length + " edits";
+        const msStr = msg.ms.toFixed(1) + " ms";
+        statLatency.textContent = msStr;
+        setMetrics(msStr + " / " + edits);
         renderDiffs(msg.diffs);
         renderTopK(msg.topK);
       } else if (msg.type === "error") {
-        if (!modelReady) {
-          setStatus("error", "Model files missing");
+        if (!stage1Ready) {
+          setBadge("error", "Missing files");
+          s1State.textContent = "Not found";
+          s1State.className = "stage-state";
+          s1Detail.textContent = msg.message;
+          overallLabel.textContent = "Place bundle files in ./model/";
+          statCache.textContent = "Missing";
           modelAlert.classList.remove("hidden");
-          diagInfo.textContent = "Model load failed: " + msg.message;
         } else {
           setMetrics("Error: " + msg.message);
         }
@@ -302,10 +440,11 @@
     };
 
     worker.onerror = function (e) {
-      setStatus("error", "Worker error");
-      diagInfo.textContent = "Worker error: " + (e.message || "serve over HTTP, not file://");
+      setBadge("error", "Worker error");
+      overallLabel.textContent = e.message || "Serve via HTTP, not file://";
     };
 
+    // Start downloading immediately upon arrival
     worker.postMessage({
       type: "init_urls",
       basePath: "model",
@@ -313,7 +452,6 @@
     });
   }
 
-  // Interactive 2D Circular QWERTY Visualizer
   function initKeyboardVisualizer() {
     const rows = [
       "1234567890-=",
@@ -346,7 +484,6 @@
         label.textContent = ch;
         const costEl = document.createElement("span");
         costEl.className = "k-cost";
-        costEl.textContent = "";
 
         btn.appendChild(label);
         btn.appendChild(costEl);
@@ -359,21 +496,45 @@
     kbdVisualizer.innerHTML = "";
     kbdVisualizer.appendChild(board);
 
-    function highlightKey(targetCh) {
-      const origin = keyCoords.get(targetCh);
-      if (!origin) return;
-      const [ox, oy] = origin;
+    function nearestKey(tx, ty, xPitch) {
+      let bestCh = "f";
+      let bestD = 1e9;
+      for (const [ch, [kx, ky]] of keyCoords.entries()) {
+        const dx = kx * xPitch - tx;
+        const dy = ky - ty;
+        const d = dx * dx + dy * dy;
+        if (d < bestD) {
+          bestD = d;
+          bestCh = ch;
+        }
+      }
+      return bestCh;
+    }
+
+    function highlight(targetCh) {
+      const low = (targetCh || "").toLowerCase();
+      if (!keyCoords.has(low)) return;
+      activeKey = low;
+
+      const xPitch = Number(optPitch.value) || 1.0;
+      const [oxRaw, oy] = keyCoords.get(low);
+      const ox = oxRaw * xPitch;
+      const shiftedKey = shiftPreview !== 0 ? nearestKey(ox + shiftPreview * xPitch, oy, xPitch) : null;
+
       const r1 = [];
       const r2 = [];
 
-      for (const [ch, [kx, ky]] of keyCoords.entries()) {
+      for (const [ch, [kxRaw, ky]] of keyCoords.entries()) {
         const { btn, costEl } = keyEls.get(ch);
-        btn.classList.remove("is-center", "is-ring1", "is-ring2");
-        const d = Math.hypot(kx - ox, ky - oy);
+        btn.classList.remove("is-center", "is-ring1", "is-ring2", "is-shifted");
+        const d = Math.hypot(kxRaw * xPitch - ox, ky - oy);
 
-        if (ch === targetCh) {
+        if (ch === low) {
           btn.classList.add("is-center");
           costEl.textContent = "0.00";
+        } else if (shiftedKey && ch === shiftedKey) {
+          btn.classList.add("is-shifted");
+          costEl.textContent = (shiftPreview > 0 ? "+" : "") + shiftPreview;
         } else if (d <= 1.35) {
           const cost = 0.24 * d;
           btn.classList.add("is-ring1");
@@ -391,41 +552,38 @@
 
       r1.sort((a, b) => a[1] - b[1]);
       r2.sort((a, b) => a[1] - b[1]);
-      const r1Str = r1.map(x => x[0]).join(", ");
-      const r2Str = r2.map(x => x[0]).join(", ");
-      kbdReadout.innerHTML =
-        "Key <strong>" + targetCh + "</strong>: Ring-1 [" + r1Str + "] &middot; Ring-2 [" + r2Str + "]";
+      const shiftStr = shiftedKey
+        ? " | shift(" + (shiftPreview > 0 ? "+" : "") + shiftPreview + ") -> '" + shiftedKey + "'"
+        : "";
+      kbdReadout.textContent =
+        "Key '" + low + "' | R1 [" + r1.map(x => x[0]).join(" ") + "] | R2 [" + r2.map(x => x[0]).join(" ") + "]" + shiftStr;
     }
 
     board.addEventListener("mouseover", function (e) {
       const k = e.target.closest(".kbd-key");
-      if (k) highlightKey(k.getAttribute("data-key"));
+      if (k) highlight(k.getAttribute("data-key"));
     });
     board.addEventListener("click", function (e) {
       const k = e.target.closest(".kbd-key");
-      if (k) highlightKey(k.getAttribute("data-key"));
+      if (k) highlight(k.getAttribute("data-key"));
     });
 
-    highlightKey("f");
+    highlightKeyFn = highlight;
+    highlight("f");
   }
 
-  // Event bindings
-  modeCompareBtn.addEventListener("click", function () {
-    setViewMode("compare");
-  });
-  modeInplaceBtn.addEventListener("click", function () {
-    setViewMode("inplace");
-  });
+  modeCompareBtn.addEventListener("click", function () { setViewMode("compare"); });
+  modeInplaceBtn.addEventListener("click", function () { setViewMode("inplace"); });
 
-  editor.addEventListener("input", function () {
+  editor.addEventListener("input", function (e) {
     updateWordCount();
+    if (e.data && e.data.length === 1 && highlightKeyFn) {
+      highlightKeyFn(e.data);
+    }
     clearTimeout(debounceTimer);
     reqCounter++;
-    if (!optAutofix.checked || !modelReady) return;
-    const delay = Number(optDelay.value) || 550;
-    debounceTimer = setTimeout(function () {
-      triggerCorrection(false);
-    }, delay);
+    if (!optAutofix.checked || !stage1Ready) return;
+    debounceTimer = setTimeout(function () { triggerCorrection(false); }, 480);
   });
 
   editor.addEventListener("keydown", function (e) {
@@ -458,7 +616,7 @@
     if (!toCopy) return;
     try {
       await navigator.clipboard.writeText(toCopy);
-      setMetrics("Copied to clipboard");
+      setMetrics("Copied");
     } catch (_) {
       const tmp = document.createElement("textarea");
       tmp.value = toCopy;
@@ -477,54 +635,55 @@
     lastFixedValue = "";
     lastOutputText = "";
     undoStack.length = 0;
+    btnUndo.disabled = true;
     updateWordCount();
-    updateUndoButton();
-    renderOutputTokens([], "");
+    renderOutput([], "");
     renderDiffs([]);
     renderTopK([]);
-    setMetrics("Cleared");
+    setMetrics("Ready");
     editor.focus();
   });
 
+  btnHypotheses.addEventListener("click", function () {
+    showHypotheses = !showHypotheses;
+    btnHypotheses.setAttribute("aria-expanded", String(showHypotheses));
+    hypothesesBox.classList.toggle("hidden", !showHypotheses);
+    if (showHypotheses && editor.value.trim() && stage1Ready) {
+      triggerCorrection(true);
+    }
+  });
+
   optPitch.addEventListener("change", function () {
-    if (!worker || !modelReady) return;
+    if (highlightKeyFn) highlightKeyFn(activeKey);
+    if (!worker || !stage1Ready) return;
     worker.postMessage({ type: "set_pitch", xPitch: Number(optPitch.value) });
   });
 
   optReranker.addEventListener("change", function () {
-    if (editor.value.trim() && modelReady) triggerCorrection(true);
-  });
-
-  candidatesPanel.addEventListener("toggle", function () {
-    if (candidatesPanel.open && editor.value.trim() && modelReady) triggerCorrection(true);
+    if (editor.value.trim() && stage1Ready) triggerCorrection(true);
   });
 
   sampleButtons.addEventListener("click", function (e) {
-    const card = e.target.closest(".sample-card");
-    if (!card) return;
+    const btn = e.target.closest(".preset-btn");
+    if (!btn) return;
     clearTimeout(debounceTimer);
-    editor.value = card.getAttribute("data-text") || "";
+    editor.value = btn.getAttribute("data-text") || "";
     lastFixedValue = "";
     updateWordCount();
     editor.focus();
     triggerCorrection(true);
   });
 
-  quickFileInput.addEventListener("change", function () {
-    const files = Array.from(quickFileInput.files || []);
-    let lmF = null, bpeF = null, onnxF = null;
-    for (const f of files) {
-      const n = f.name.toLowerCase();
-      if (n.endsWith(".gz") || n.includes("lm_pack")) lmF = f;
-      else if (n.endsWith(".onnx")) onnxF = f;
-      else if (n.endsWith(".json")) bpeF = f;
-    }
-    sendLocalFiles(lmF, bpeF, onnxF);
+  shiftBtns.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      shiftPreview = Number(btn.getAttribute("data-shift")) || 0;
+      shiftBtns.forEach(function (b) { b.classList.toggle("active", b === btn); });
+      if (highlightKeyFn) highlightKeyFn(activeKey);
+    });
   });
 
-  btnLoadLocal.addEventListener("click", function () {
-    sendLocalFiles(fileLm.files[0] || null, fileBpe.files[0] || null, fileOnnx.files[0] || null);
-  });
+  quickFileInput.addEventListener("change", function () { loadManualFiles(quickFileInput.files); });
+  railFileInput.addEventListener("change", function () { loadManualFiles(railFileInput.files); });
 
   setViewMode("compare");
   updateWordCount();
